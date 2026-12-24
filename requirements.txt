@@ -1,0 +1,10 @@
+# Sanskrit-to-Hindi generation (Qwen3, Gemma 3, TranslateGemma and MADLAD-400).
+# Use a CUDA-enabled PyTorch build compatible with the target GPU and driver.
+torch>=2.6,<3
+transformers==4.57.6
+accelerate>=1.1,<2
+tqdm>=4.66,<5
+
+# SentencePiece tokenizers and conversion to fast tokenizers.
+sentencepiece>=0.2,<0.3
+protobuf>=4.25,<7
