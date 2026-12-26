@@ -1,5 +1,3 @@
-"""Run the 37 Sanskrit-to-Hindi translation jobs in README order."""
-
 import argparse
 import subprocess
 import sys
