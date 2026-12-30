@@ -1,3 +1,5 @@
 venv
 diagrams/
 .ipynb_checkpoints/
+
+.score_cache/

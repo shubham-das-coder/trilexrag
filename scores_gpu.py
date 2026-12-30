@@ -1,131 +1,205 @@
-import os
-import json
-import warnings
-import torch
+import json, os, sys, warnings, hashlib
+from pathlib import Path
+from decimal import Decimal, ROUND_HALF_UP
+from statistics import fmean
 
 warnings.filterwarnings("ignore")
+cache = Path(".score_cache").resolve()
+cache.mkdir(exist_ok=True)
+os.environ["HF_HUB_CACHE"] = str(cache / "hub")
+os.environ["HF_HUB_OFFLINE"] = "1"
+groups = "zs os fs se/r1 seh/r1 sh/r1 she/r1 nmt".split()
+datasets = ["flores_plus", "in22_conv", "in22_gen", "nios"]
+neural = ["wmt22_comet_da", "bert_precision", "bert_recall", "bert_f1"]
+metrics = ["bleu", "chrf", "chrf++", "meteor", *neural, "token_precision", "token_recall", "token_f1"]
 
-# 1. Device Setup and Verification
-device = "cuda" if torch.cuda.is_available() else "cpu"
-print(f"Using device: {device}")
 
-if device == "cuda":
-    print(f"GPU Name: {torch.cuda.get_device_name(0)}")
-    torch.set_float32_matmul_precision('high')
-else:
-    print("WARNING: PyTorch cannot detect a GPU. Ensure CUDA-enabled PyTorch is installed.")
+def jobs():
+    for group in groups:
+        for folder in sorted({f.parent for f in Path(group).rglob("*.jsonl") if f.stem in datasets}):
+            yield folder, [folder / (d+".jsonl") for d in datasets if (folder / (d+".jsonl")).exists()]
 
-import evaluate
-from comet import download_model, load_from_checkpoint
 
-INPUT_FOLDER = "nmt/indictrans2-1b"
-OUTPUT_SCORES_JSONL = os.path.join(INPUT_FOLDER, "scores.jsonl")
+def read(path):
+    rows = [json.loads(line) for line in path.open(encoding="utf8")]
+    return [[r[k].strip() for r in rows] for k in ("san","hin","gen")]
 
-os.makedirs(os.path.dirname(OUTPUT_SCORES_JSONL), exist_ok=True)
 
-if not os.path.exists(OUTPUT_SCORES_JSONL):
-    open(OUTPUT_SCORES_JSONL, "w").close()
+def checkpoint(path, stage):
+    key = hashlib.sha256(path.read_bytes()).hexdigest()
+    return cache / (key + "." + stage + ".json")
 
-# 2. Load Evaluation Metrics
-bleu = evaluate.load("bleu")
-chrf = evaluate.load("chrf")
-meteor = evaluate.load("meteor")
 
-# Pass device explicitly to BERTScore
-bert = evaluate.load("bertscore", device=device)
+def write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(data, encoding="utf8")
+    tmp.replace(path)
 
-# Load COMET Model
-model_path = download_model("Unbabel/wmt22-comet-da")
-comet_model = load_from_checkpoint(model_path)
 
-# Ensure COMET model itself is on GPU if available
-if device == "cuda":
-    comet_model.to("cuda")
+def cpu(s, r, p):
+    from sacrebleu.metrics import CHRF
+    from nltk import word_tokenize
+    from nltk.translate.meteor_score import single_meteor_score
+    from nmt_bleu import compute_bleu
+    from tokenizer_13a import Tokenizer13a
+    tok = Tokenizer13a()
+    bleu = compute_bleu([[tok(t)] for t in r], [tok(t) for t in p])[0]
+    refs = " ".join(r).split()
+    preds = " ".join(p).split()
+    vocab = set(refs)
+    matches = sum(t in vocab for t in preds)
+    a = matches / max(len(preds),1)
+    b = matches / max(len(refs),1)
+    return dict(num_samples=len(p), bleu=bleu, chrf=CHRF().corpus_score(p,[r]).score,
+                **{"chrf++":CHRF(word_order=2).corpus_score(p,[r]).score},
+                meteor=fmean(single_meteor_score(word_tokenize(x),word_tokenize(y)) for x,y in zip(r,p)),
+                token_precision=a, token_recall=b, token_f1=2*a*b/(a+b) if a+b else 0)
 
-for file_name in os.listdir(INPUT_FOLDER):
-    if not file_name.endswith(".jsonl"):
-        continue
 
-    file_path = os.path.join(INPUT_FOLDER, file_name)
+def format_row(row):
+    fields = [json.dumps(k)+": "+json.dumps(row[k]) for k in ("file","num_samples")]
+    for k in metrics:
+        v = Decimal(str(row[k])) * (1 if k.startswith("chrf") else 100)
+        if not 0 <= v <= 100:
+            raise ValueError((k,v))
+        fields.append(json.dumps(k)+": "+str(v.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)))
+    return "{"+", ".join(fields)+"}\n"
 
-    sources = []
-    references = []
-    predictions = []
 
-    with open(file_path, "r", encoding="utf-8") as f:
-        for line in f:
-            obj = json.loads(line)
-            if "san" in obj and "hin" in obj and "gen" in obj:
-                sources.append(obj["san"].strip())
-                references.append(obj["hin"].strip())
-                predictions.append(obj["gen"].strip())
+def publish(folder, paths):
+    lines = []
+    for p in paths:
+        row = {"file":p.name}
+        for stage in ("cpu","comet","bert"):
+            target = checkpoint(p,stage)
+            if not target.exists():
+                return
+            row.update(json.loads(target.read_text()))
+        lines.append(format_row(row))
+    write(Path("scores") / folder.parts[0] / (folder.name.replace("-","_")+".jsonl"), "".join(lines))
 
-    min_len = min(len(sources), len(references), len(predictions))
 
-    if min_len == 0:
-        continue
+def run(stage, fn):
+    for folder, paths in jobs():
+        for path in paths:
+            dest = checkpoint(path,stage)
+            if not dest.exists():
+                print(stage,path,flush=True)
+                result = fn(*read(path))
+                write(dest,json.dumps(result,allow_nan=False))
+        publish(folder,paths)
 
-    sources = sources[:min_len]
-    references = references[:min_len]
-    predictions = predictions[:min_len]
 
-    # CPU Metrics
-    bleu_score = bleu.compute(predictions=predictions, references=references)
-    chrf_score = chrf.compute(predictions=predictions, references=references)
-    chrfpp_score = chrf.compute(predictions=predictions, references=references, word_order=2)
-    meteor_score = meteor.compute(predictions=predictions, references=references)
+def validate():
+    gold = {}
+    for name in datasets:
+        with open("data/"+name+".jsonl", encoding="utf8") as stream:
+            gold[name] = [(r["san"].strip(), r["hin"].strip()) for r in map(json.loads, stream)]
+    for folder, paths in jobs():
+        if len(paths) != 4:
+            raise ValueError(folder)
+        for path in paths:
+            s,r,p = read(path)
+            if list(zip(s,r)) != gold[path.stem]:
+                raise ValueError(f"Dataset mismatch: {path}")
+    print("Verified",len(list(jobs())),"runs", {k:len(v) for k,v in gold.items()},flush=True)
 
-    # GPU Metric: COMET
-    data = [{"src": s, "mt": p, "ref": r} for s, p, r in zip(sources, predictions, references)]
-    num_gpus = 1 if device == "cuda" else 0
-    comet_output = comet_model.predict(
-        data, 
-        batch_size=1,
-        gpus=num_gpus,
-        accelerator="gpu" if device == "cuda" else "cpu"
-    )
-    comet_score = sum(comet_output["scores"]) / len(comet_output["scores"])
 
-    # GPU Metric: BERTScore
-    bert_result = bert.compute(
-        predictions=predictions, 
-        references=references, 
-        model_type="xlm-roberta-large",
-        device=device
-    )
-    bert_precision = sum(bert_result["precision"]) / len(bert_result["precision"])
-    bert_recall = sum(bert_result["recall"]) / len(bert_result["recall"])
-    bert_f1 = sum(bert_result["f1"]) / len(bert_result["f1"])
+def gpu(stage):
+    import torch
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA required")
+    print(stage,torch.cuda.get_device_name(),flush=True)
+    torch.set_float32_matmul_precision("high")
+    torch.set_num_threads(2)
+    if stage == "comet":
+        from comet import load_from_checkpoint
+        ckpt = next((cache/"hub").rglob("model.ckpt"))
+        model = load_from_checkpoint(str(ckpt),local_files_only=True).eval().cuda()
+        embeddings = {}
 
-    # Basic Token Match
-    flat_preds = [tok for sent in predictions for tok in sent.split()]
-    flat_refs = [tok for sent in references for tok in sent.split()]
+        def encode(texts):
+            unknown = sorted(set(texts)-embeddings.keys(), key=len, reverse=True)
+            for batch in batches(unknown):
+                inputs = model.encoder.prepare_sample(batch)
+                values = model.get_sentence_embedding(inputs["input_ids"].cuda(),
+                                                      inputs["attention_mask"].cuda()).cpu()
+                embeddings.update(zip(batch,values))
+            return torch.stack([embeddings[t] for t in texts]).cuda()
 
-    matched = sum(1 for tok in flat_preds if tok in flat_refs)
+        def score(s,r,p):
+            src,ref,mt = encode(s),encode(r),encode(p)
+            scores = torch.cat([model.estimate(a,b,c).score.reshape(-1)
+                                for a,b,c in zip(src.split(128),mt.split(128),ref.split(128))])
+            return {neural[0]:scores.double().mean().item()}
+    else:
+        from collections import defaultdict
+        from bert_score import BERTScorer
+        from bert_score.utils import get_bert_embedding, greedy_cos_idf
+        from torch.nn.utils.rnn import pad_sequence
+        scorer = BERTScorer(model_type="xlm-roberta-large",device="cuda")
+        tok = scorer._tokenizer
+        weights = defaultdict(lambda:1.,{tok.sep_token_id:0,tok.cls_token_id:0})
+        embeddings = {}
 
-    token_precision = matched / len(flat_preds) if len(flat_preds) > 0 else 0
-    token_recall = matched / len(flat_refs) if len(flat_refs) > 0 else 0
-    token_f1 = 2 * token_precision * token_recall / (token_precision + token_recall) if (token_precision + token_recall) > 0 else 0
+        def pad(texts):
+            embs,ids = zip(*(embeddings[t] for t in texts))
+            e = pad_sequence(embs,batch_first=True,padding_value=2.).cuda()
+            lens = torch.tensor([len(a) for a in ids],device="cuda")
+            mask = torch.arange(e.shape[1],device="cuda")[None,:] < lens[:,None]
+            return e,mask,pad_sequence(ids,batch_first=True).cuda()
 
-    result = {
-        "file": file_name,
-        "num_samples": min_len,
-        "bleu": bleu_score["bleu"],
-        "chrf": chrf_score["score"],
-        "chrf++": chrfpp_score["score"],
-        "meteor": meteor_score["meteor"],
-        "wmt22_comet_da": comet_score,
-        "bert_precision": bert_precision,
-        "bert_recall": bert_recall,
-        "bert_f1": bert_f1,
-        "token_precision": token_precision,
-        "token_recall": token_recall,
-        "token_f1": token_f1
-    }
+        def score(s,r,p):
+            unknown = sorted(set(r+p)-embeddings.keys(),key=len,reverse=True)
+            for batch in batches(unknown):
+                e,m,w = get_bert_embedding(batch,scorer._model,tok,weights,device="cuda")
+                for t,a,n,b in zip(batch,e.cpu(),m.sum(1).tolist(),w.cpu()):
+                    embeddings[t] = (a[:n].clone(),b[:n].clone())
+            values = []
+            for i in range(0,len(r),32):
+                result = greedy_cos_idf(*pad(r[i:i+32]),*pad(p[i:i+32]),False)
+                values.append(torch.stack(result,dim=1))
+            means = torch.cat(values).double().mean(0).tolist()
+            return dict(zip(neural[1:],means))
 
-    with open(OUTPUT_SCORES_JSONL, "a", encoding="utf-8") as f:
-        f.write(json.dumps(result, ensure_ascii=False) + "\n")
+    def batches(texts):
+        i = 0
+        while i < len(texts):
+            size = max(1,min(32, 1800//max(1,len(texts[i]))))
+            yield texts[i:i+size]
+            i += size
 
-    print(json.dumps(result, ensure_ascii=False))
+    with torch.inference_mode():
+        refs = set()
+        for folder, paths in jobs():
+            for path in paths:
+                dest = checkpoint(path, stage)
+                if dest.exists():
+                    continue
+                print(stage, path, flush=True)
+                s, r, p = read(path)
+                result = score(s, r, p)
+                write(dest, json.dumps(result, allow_nan=False))
+                if stage == "bert":
+                    refs.update(r)
+                    if len(embeddings) > len(refs) + 8000:
+                        for t in embeddings.keys() - refs:
+                            del embeddings[t]
+            publish(folder, paths)
 
-print("Saved: ", OUTPUT_SCORES_JSONL)
+
+if __name__ == "__main__":
+    import subprocess
+    if len(sys.argv)==1:
+        validate()
+        for phase in ("cpu","comet","bert"):
+            subprocess.run([sys.executable,"-u",__file__,phase],check=True)
+    elif sys.argv[1] == "cpu":
+        module = Path.home()/".cache/huggingface/modules/evaluate_modules/metrics/evaluate-metric--bleu"
+        sys.path.insert(0,str(next(module.rglob("nmt_bleu.py")).parent))
+        run("cpu",cpu)
+    elif sys.argv[1] in ("comet","bert"):
+        gpu(sys.argv[1])
+    elif sys.argv[1]=="check":
+        validate()
